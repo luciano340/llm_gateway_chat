@@ -1,0 +1,146 @@
+import os
+import requests
+from openrouter import OpenRouter
+from flask import Flask, render_template, request, jsonify
+from dotenv import load_dotenv
+
+load_dotenv()
+
+app = Flask(__name__)
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+MAX_MESSAGES_BEFORE_SUMMARY = 25
+CONVERSATION_HISTORY = []
+
+def summarize_history(history, model):
+    formatted_history = []
+    for msg in history:
+        content = msg['content']
+        if isinstance(content, list):
+            text = " ".join([part['text'] for part in content if part.get('type') == 'text'])
+        else:
+            text = content
+        formatted_history.append(f"{msg['role']}: {text}")
+        
+    conversation_text = "\n".join(formatted_history)
+    summary_prompt = f"Please provide a concise summary (max 3 paragraphs) of the main points and context of this conversation. Conversation:\n{conversation_text}"
+    
+    try:
+        with OpenRouter(api_key=OPENROUTER_API_KEY) as openrouter:
+            res = openrouter.chat.send(
+                models=[model],
+                messages=[{"content": summary_prompt, "role": "system"}],
+                stream=False
+            )
+            return res.choices[0].message.content
+    except Exception as e:
+        return str(e)
+    
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    global CONVERSATION_HISTORY
+    data = request.json
+    user_message = data.get("message", "")
+    model = data.get("model")
+    print(model)
+    image_base64 = data.get("image")
+
+    image_generation_models = ["openai/gpt-image-2", "openai/dall-e-3"]
+
+    if model in image_generation_models:
+        CONVERSATION_HISTORY.append({"content": user_message, "role": "user"})
+        
+        headers = {
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "HTTP-Referer": "http://localhost:5000",
+            "Content-Type": "application/json"
+        }
+        
+        payload = {
+            "model": model,
+            "prompt": user_message
+        }
+        
+        try:
+            resp = requests.post("https://openrouter.ai/api/v1/images/generations", headers=headers, json=payload)
+            result = resp.json()
+                        
+            if "data" in result and len(result["data"]) > 0:
+                image_data = result["data"][0]
+                
+                if "url" in image_data:
+                    img_url = image_data["url"]
+                    bot_reply = f"Here is the image you requested:\n\n![AI Generated Image]({img_url})"
+                    
+                elif "b64_json" in image_data:
+                    img_b64 = image_data["b64_json"]
+                    bot_reply = f"Here is the image you requested:\n\n![AI Generated Image](data:image/png;base64,{img_b64})"
+                    
+                else:
+                    CONVERSATION_HISTORY.pop()
+                    return jsonify({"error": f"Unknown image format. Terminal: {image_data}"}), 500
+                
+                CONVERSATION_HISTORY.append({"content": "image generated, but b64 not saved for safety", "role": "assistant"})
+                return jsonify({"reply": bot_reply})
+                
+            else:
+                CONVERSATION_HISTORY.pop()
+                return jsonify({"error": f"Generation failed. API Response: {result}"}), 500
+                
+        except Exception as e:
+            CONVERSATION_HISTORY.pop()
+            return jsonify({"error": f"Internal error processing the image: {str(e)}"}), 500
+
+    if image_base64:
+        message_content = []
+        if user_message:
+            message_content.append({"type": "text", "text": user_message})
+        message_content.append({"type": "image_url", "image_url": {"url": image_base64}})
+    else:
+        message_content = user_message
+
+    if message_content:
+        CONVERSATION_HISTORY.append({"content": message_content, "role": "user"})
+
+    if len(CONVERSATION_HISTORY) >= MAX_MESSAGES_BEFORE_SUMMARY:
+        messages_to_summarize = CONVERSATION_HISTORY[:-1] 
+        summary = summarize_history(messages_to_summarize, model)
+        new_memory = [
+            {"role": "system", "content": f"Previous conversation context: {summary}"},
+            CONVERSATION_HISTORY[-1]
+        ]
+        CONVERSATION_HISTORY = new_memory
+
+    try:
+        with OpenRouter(api_key=OPENROUTER_API_KEY) as openrouter:
+            res = openrouter.chat.send(
+                models=[model],
+                messages=CONVERSATION_HISTORY,
+                provider={"sort": {"by": "price", "partition": "none"}},
+                stream=False
+            )
+
+        if res.choices and len(res.choices) > 0:
+            bot_reply = res.choices[0].message.content
+            CONVERSATION_HISTORY.append({"content": bot_reply, "role": "assistant"})
+        else:
+            bot_reply = "No response generated by AI."
+
+        return jsonify({"reply": bot_reply})
+    
+    except Exception as e:
+        error_msg = str(e)
+        if CONVERSATION_HISTORY and CONVERSATION_HISTORY[-1]["role"] == "user":
+            CONVERSATION_HISTORY.pop()
+
+        if "validation errors for Unmarshaller" in error_msg or "502" in error_msg:
+            friendly_message = "The AI provider is temporarily unstable or overloaded (Error 502). Please try again."
+            return jsonify({"error": friendly_message}), 502
+            
+        return jsonify({"error": f"Internal error: {error_msg}"}), 500
+    
+if __name__ == "__main__":
+    app.run(debug=True)
